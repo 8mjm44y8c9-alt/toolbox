@@ -1392,13 +1392,92 @@ function doExportSplit(){
 
 /* ============================================================
    云同步：借你自己的 GitHub Gist 当中转站
-   只同步文字（提示词/分类/名字），预览图留在各自设备上
+   文字原样同步；预览图压缩成小图一起同步（原图只留本机）
    ============================================================ */
 const SYNC_KEY = 'promptarchive.sync.v1';
 const SYNC_FILE = 'toolbox.json';
+const SHRINK_CACHE = {};
 let syncTimer = null;
 let SYNC_LOCK = false;
 let SYNC_BUSY = false;
+
+/* 把 dataURL 图片压到指定边长，用于云端传输；压缩结果按内容缓存，不重复算 */
+function shrinkImage(src, maxSide, q){
+  if (!src || src.indexOf('data:image') !== 0) return Promise.resolve(src);
+  const key = maxSide + '|' + q + '|' + src.length + '|' + src.slice(-48);
+  if (SHRINK_CACHE[key]) return Promise.resolve(SHRINK_CACHE[key]);
+  return new Promise(resolve => {
+    let done = false;
+    const finish = v => { if (!done){ done = true; resolve(v); } };
+    setTimeout(() => finish(src), 8000);
+    const img = new Image();
+    img.onload = function(){
+      try{
+        let w = img.naturalWidth || 1, h = img.naturalHeight || 1;
+        const m = Math.max(w, h);
+        if (m > maxSide){ const r = maxSide / m; w = Math.max(1, Math.round(w * r)); h = Math.max(1, Math.round(h * r)); }
+        const cv = document.createElement('canvas');
+        cv.width = w; cv.height = h;
+        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+        const out = cv.toDataURL('image/jpeg', q);
+        if (out && out.length < src.length){ SHRINK_CACHE[key] = out; finish(out); }
+        else finish(src);
+      }catch(e){ finish(src); }
+    };
+    img.onerror = function(){ finish(src); };
+    img.src = src;
+  });
+}
+/* 生成要上传的云端内容：带上压缩后的预览图 */
+async function buildSyncPayload(){
+  const withImg = syncCfg().images !== false;
+  const cp = JSON.parse(JSON.stringify(S));
+  const lists = ['artists', 'actions', 'characters'];
+  if (!withImg){
+    lists.forEach(k => (cp[k] || []).forEach(it => {
+      it.image = ''; it.gallery = [];
+      (it.outfits || []).forEach(o => { o.image = ''; });
+      (it.extras || []).forEach(x => { x.image = ''; });
+    }));
+    return JSON.stringify(cp);
+  }
+  const jobs = [];
+  lists.forEach(k => (cp[k] || []).forEach(it => {
+    if (it.image) jobs.push(it);
+    (it.gallery || []).forEach(g => { if (g.image) jobs.push(g); });
+    (it.outfits || []).forEach(o => { if (o.image) jobs.push(o); });
+    (it.extras || []).forEach(x => { if (x.image) jobs.push(x); });
+  }));
+  if (jobs.length){
+    let i = 0;
+    const worker = async function(){
+      while (i < jobs.length){
+        const j = jobs[i++];
+        j.image = await shrinkImage(j.image, 640, 0.62);
+      }
+    };
+    const n = Math.min(4, jobs.length);
+    const ws = [];
+    for (let k = 0; k < n; k++) ws.push(worker());
+    await Promise.all(ws);
+  }
+  let text = JSON.stringify(cp);
+  /* 还是太大就再压一档，实在不行只传文字，绝不让手机端崩掉 */
+  if (text.length > 4.5 * 1024 * 1024){
+    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 380, 0.5);
+    text = JSON.stringify(cp);
+  }
+  if (text.length > 6 * 1024 * 1024){
+    lists.forEach(k => (cp[k] || []).forEach(it => {
+      it.image = ''; it.gallery = [];
+      (it.outfits || []).forEach(o => { o.image = ''; });
+      (it.extras || []).forEach(x => { x.image = ''; });
+    }));
+    text = JSON.stringify(cp);
+    setTimeout(() => toast('图片太多，这次只同步了文字，图还在你电脑上', 5000), 300);
+  }
+  return text;
+}
 
 function syncCfg(){
   try{ return JSON.parse(localStorage.getItem(SYNC_KEY) || '{}') || {}; }
@@ -1441,7 +1520,7 @@ function ghApi(path, opts){
     });
   });
 }
-/* 合并云端文字：以云端为准，但预览图沿用本机已有的（云端不存图） */
+/* 合并云端：以云端为准，但本机已有的预览图优先保留（云端是小图，能补位但不顶掉原图） */
 function applyRemoteText(remote){
   const nd = normalize(remote);
   const keepImg = function(localList, remoteNew){
@@ -1476,9 +1555,11 @@ function syncPush(silent){
   SYNC_BUSY = true;
   syncBadge('busy');
   const c = syncCfg();
-  const body = { files: {} };
-  body.files[SYNC_FILE] = { content: JSON.stringify(stripImages(S)) };
-  return ghApi('/gists/' + c.gist, { method: 'PATCH', body: JSON.stringify(body) })
+  return buildSyncPayload().then(content => {
+    const body = { files: {} };
+    body.files[SYNC_FILE] = { content: content };
+    return ghApi('/gists/' + c.gist, { method: 'PATCH', body: JSON.stringify(body) });
+  })
     .then(g => {
       const cfg = syncCfg();
       cfg.pushedAt = Date.now();
@@ -1563,8 +1644,10 @@ function syncCreate(){
     public: false,
     files: {}
   };
-  body.files[SYNC_FILE] = { content: JSON.stringify(stripImages(S)) };
-  ghApi('/gists', { method: 'POST', body: JSON.stringify(body) })
+  buildSyncPayload().then(content => {
+    body.files[SYNC_FILE] = { content: content };
+    return ghApi('/gists', { method: 'POST', body: JSON.stringify(body) });
+  })
     .then(g => {
       const c2 = syncCfg();
       c2.gist = g.id;
@@ -1585,10 +1668,12 @@ function openSyncModal(){
   const stateTxt = on
     ? '已开启' + (c.remoteAt ? '，云端最后更新 ' + new Date(c.remoteAt).toLocaleString() : '')
     : '未开启';
+  const imgOn = c.images !== false;
   openModal('云同步',
-    '<div class="field" style="font-size:12.5px;color:var(--muted);line-height:1.7">状态：' + esc(stateTxt) + '<br>只同步文字提示词、名字和分类，<b>预览图留在各自设备上</b>，所以又快又小。电脑改完约 3 秒自动上传，手机打开会自动拉最新。</div>' +
+    '<div class="field" style="font-size:12.5px;color:var(--muted);line-height:1.7">状态：' + esc(stateTxt) + '<br>文字原样同步；预览图会压成 640px 小图一起同步（手机上看卡片够用，原图仍留在电脑）。电脑改完约 3 秒自动上传，手机打开自动拉最新，两边都能改。</div>' +
     '<div class="field"><label>GitHub 令牌（只需 gist 权限）</label><input id="syncToken" type="password" placeholder="ghp_ 开头的那串" value="' + esc(c.token || '') + '"></div>' +
     '<div class="field"><label>Gist 编号（没有就点下面的按钮自动建）</label><input id="syncGist" placeholder="例如 3f2a1b9c..." value="' + esc(c.gist || '') + '"></div>' +
+    '<div class="field" style="display:flex;align-items:center;gap:8px"><input id="syncImages" type="checkbox" ' + (imgOn ? 'checked' : '') + ' style="width:auto"><label for="syncImages" style="margin:0">同步预览图（压缩后，占用云端空间）</label></div>' +
     '<div class="field"><button class="btn" style="width:100%" data-act="sync-create">自动创建同步仓库</button></div>' +
     '<div class="field"><button class="btn" style="width:100%" data-act="sync-now">立即上传本机内容</button></div>' +
     '<div class="field"><button class="btn" style="width:100%" data-act="sync-pull">从云端拉取最新</button></div>' +
@@ -1600,12 +1685,14 @@ function openSyncModal(){
 function commitSync(){
   const tok = (($('#syncToken') || {}).value || '').trim();
   const gid = (($('#syncGist') || {}).value || '').trim();
+  const imgEl = $('#syncImages');
   if (!tok){ toast('先填 GitHub 令牌'); return; }
   if (!gid){ toast('先点「自动创建同步仓库」，或填一个 Gist 编号'); return; }
   const cfg = syncCfg();
   cfg.token = tok;
   cfg.gist = gid;
   cfg.enabled = true;
+  cfg.images = imgEl ? !!imgEl.checked : true;
   syncSaveCfg(cfg);
   closeModal();
   toast('同步已开启，正在核对云端…', 5000);
