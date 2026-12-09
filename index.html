@@ -513,7 +513,12 @@ function save(){
   saveTimer = setTimeout(() => persistNow(), 320);
 }
 /* 立即落库：保存 / 删除 / 归类等关键操作不等防抖，避免页面被挂起时丢数据 */
-function persistNow(){ SIZE_CACHE.obj = null; if (S) Store.set(S).then(r => { if (r && !r.ok) storageWarn(r.reason); }); }
+function persistNow(){
+  SIZE_CACHE.obj = null;
+  if (!S) return;
+  Store.set(S).then(r => { if (r && !r.ok) storageWarn(r.reason); });
+  if (!SYNC_LOCK) syncSchedule();
+}
 function flushSave(){ return S ? Store.set(S).then(r => { if (r && !r.ok) storageWarn(r.reason); return r; }) : Promise.resolve({ ok: true }); }
 window.addEventListener('beforeunload', flushSave);
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
@@ -824,6 +829,7 @@ function viewHome(){
         '<button class="btn small" data-act="share" title="选择卡片分享">分享</button>' +
         '<button class="btn small" data-act="export" title="导出备份">导出</button>' +
         '<button class="btn small" data-act="import" title="导入备份">导入</button>' +
+        '<button class="btn small" data-act="sync" title="云同步">同步</button>' +
       '</div>' +
     '</div>' +
 
@@ -859,6 +865,7 @@ function homePageHtml(c){
         '<button class="btn small" data-act="share" title="选择卡片分享">分享</button>' +
         '<button class="btn small" data-act="export" title="导出备份">导出</button>' +
         '<button class="btn small" data-act="import" title="导入备份">导入</button>' +
+        '<button class="btn small" data-act="sync" title="云同步">同步</button>' +
       '</div>' +
     '</div>' +
     '<nav class="nav home-nav">' +
@@ -1274,6 +1281,7 @@ function openEditor(kind, id){
 }
 
 function commit(){
+  if (MODAL === 'sync'){ commitSync(); return; }
   if (MODAL === 'import'){
     const ta = $('#importText');
     const text = ta ? ta.value.trim() : '';
@@ -1380,6 +1388,231 @@ function doExportSplit(){
         'prompt-part-' + (i + 1) + 'of' + parts + '.json');
     }, i * 900);
   }
+}
+
+/* ============================================================
+   云同步：借你自己的 GitHub Gist 当中转站
+   只同步文字（提示词/分类/名字），预览图留在各自设备上
+   ============================================================ */
+const SYNC_KEY = 'promptarchive.sync.v1';
+const SYNC_FILE = 'toolbox.json';
+let syncTimer = null;
+let SYNC_LOCK = false;
+let SYNC_BUSY = false;
+
+function syncCfg(){
+  try{ return JSON.parse(localStorage.getItem(SYNC_KEY) || '{}') || {}; }
+  catch(e){ return {}; }
+}
+function syncSaveCfg(cfg){
+  try{ localStorage.setItem(SYNC_KEY, JSON.stringify(cfg || {})); }catch(e){}
+}
+function syncOn(){
+  const c = syncCfg();
+  return !!(c.enabled && c.token && c.gist);
+}
+function syncBadge(state){
+  $$('[data-act="sync"]').forEach(b => {
+    b.textContent = state === 'busy' ? '同步中' : (state === 'err' ? '同步失败' : '同步');
+    b.style.opacity = state === 'err' ? '0.55' : '';
+  });
+}
+function ghApi(path, opts){
+  const c = syncCfg();
+  const o = Object.assign({}, opts || {});
+  o.headers = Object.assign({
+    'Authorization': 'Bearer ' + (c.token || ''),
+    'Accept': 'application/vnd.github+json',
+    'Content-Type': 'application/json'
+  }, o.headers || {});
+  return fetch('https://api.github.com' + path, o).then(r => {
+    return r.text().then(t => {
+      let j = null;
+      try{ j = t ? JSON.parse(t) : null; }catch(e){ j = null; }
+      if (!r.ok){
+        let msg = (j && j.message) ? j.message : ('HTTP ' + r.status);
+        if (r.status === 401) msg = '令牌无效或已过期';
+        if (r.status === 404) msg = '找不到这个 Gist（编号错了，或令牌没权限）';
+        const err = new Error(msg);
+        err.status = r.status;
+        throw err;
+      }
+      return j;
+    });
+  });
+}
+/* 合并云端文字：以云端为准，但预览图沿用本机已有的（云端不存图） */
+function applyRemoteText(remote){
+  const nd = normalize(remote);
+  const keepImg = function(localList, remoteNew){
+    const map = {};
+    (localList || []).forEach(it => { if (it && it.id) map[it.id] = it; });
+    return (remoteNew || []).map(it => {
+      const L = map[it.id];
+      if (!L) return it;
+      if (L.image){ it.image = L.image; }
+      if (L.imagePos){ it.imagePos = L.imagePos; }
+      const og = {}; (L.gallery || []).forEach(g => { og[g.id] = g; });
+      (it.gallery || []).forEach(g => { if (!g.image && og[g.id]) g.image = og[g.id].image; });
+      const oo = {}; (L.outfits || []).forEach(o => { oo[o.id] = o; });
+      (it.outfits || []).forEach(o => { if (!o.image && oo[o.id]) o.image = oo[o.id].image; });
+      const oe = {}; (L.extras || []).forEach(x => { oe[x.id] = x; });
+      (it.extras || []).forEach(x => { if (!x.image && oe[x.id]) x.image = oe[x.id].image; });
+      return it;
+    });
+  };
+  nd.artists = keepImg(S.artists, nd.artists);
+  nd.actions = keepImg(S.actions, nd.actions);
+  nd.characters = keepImg(S.characters, nd.characters);
+  SYNC_LOCK = true;
+  S = nd;
+  SIZE_CACHE.obj = null;
+  render();
+  Store.set(S).then(() => { SYNC_LOCK = false; });
+}
+function syncPush(silent){
+  if (!syncOn()) return Promise.resolve({ ok: false, reason: '未开启同步' });
+  if (SYNC_BUSY) return Promise.resolve({ ok: false, reason: '正在同步中' });
+  SYNC_BUSY = true;
+  syncBadge('busy');
+  const c = syncCfg();
+  const body = { files: {} };
+  body.files[SYNC_FILE] = { content: JSON.stringify(stripImages(S)) };
+  return ghApi('/gists/' + c.gist, { method: 'PATCH', body: JSON.stringify(body) })
+    .then(g => {
+      const cfg = syncCfg();
+      cfg.pushedAt = Date.now();
+      if (g && g.updated_at) cfg.remoteAt = g.updated_at;
+      syncSaveCfg(cfg);
+      SYNC_BUSY = false;
+      syncBadge('ok');
+      if (!silent) toast('已上传到云端');
+      return { ok: true };
+    })
+    .catch(e => {
+      SYNC_BUSY = false;
+      syncBadge('err');
+      if (!silent) toast('上传失败：' + e.message, 6000);
+      return { ok: false, reason: e.message };
+    });
+}
+function syncPull(silent, force){
+  if (!syncOn()) return Promise.resolve({ ok: false, reason: '未开启同步' });
+  if (SYNC_BUSY) return Promise.resolve({ ok: false, reason: '正在同步中' });
+  SYNC_BUSY = true;
+  syncBadge('busy');
+  const c = syncCfg();
+  return ghApi('/gists/' + c.gist)
+    .then(g => {
+      const remoteAt = Date.parse((g && g.updated_at) || '') || 0;
+      const cfg0 = syncCfg();
+      /* 本机有没上传的改动、而且比云端新 → 不覆盖本机 */
+      if (!force && (cfg0.editAt || 0) > remoteAt && (cfg0.editAt || 0) > (cfg0.pushedAt || 0)){
+        SYNC_BUSY = false;
+        syncBadge('ok');
+        return { ok: true, skipped: 'local-newer', remoteAt };
+      }
+      const f = g && g.files && g.files[SYNC_FILE];
+      const content = f ? (f.content || '') : '';
+      const cfg = syncCfg();
+      cfg.remoteAt = g.updated_at || '';
+      cfg.pulledAt = Date.now();
+      syncSaveCfg(cfg);
+      if (!content){
+        SYNC_BUSY = false;
+        syncBadge('ok');
+        return { ok: true, empty: true };
+      }
+      let d = null;
+      try{ d = JSON.parse(content); }
+      catch(e){ throw new Error('云端内容损坏'); }
+      applyRemoteText(d);
+      SYNC_BUSY = false;
+      syncBadge('ok');
+      if (!silent) toast('已从云端拉取最新');
+      return { ok: true, remoteAt };
+    })
+    .catch(e => {
+      SYNC_BUSY = false;
+      syncBadge('err');
+      if (!silent) toast('拉取失败：' + e.message, 6000);
+      return { ok: false, reason: e.message };
+    });
+}
+function syncSchedule(){
+  if (!syncOn()) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => {
+    if (SYNC_LOCK || !syncOn()) return;
+    const c = syncCfg();
+    c.editAt = Date.now();
+    syncSaveCfg(c);
+    syncPush(true);
+  }, 3000);
+}
+function syncCreate(){
+  const tok = ($('#syncToken') || {}).value || '';
+  if (!tok.trim()){ toast('先填令牌'); return; }
+  const cfg = syncCfg();
+  cfg.token = tok.trim();
+  syncSaveCfg(cfg);
+  syncBadge('busy');
+  toast('正在创建同步仓库…', 6000);
+  const body = {
+    description: 'prompt-archive 画师串工具箱 同步文件',
+    public: false,
+    files: {}
+  };
+  body.files[SYNC_FILE] = { content: JSON.stringify(stripImages(S)) };
+  ghApi('/gists', { method: 'POST', body: JSON.stringify(body) })
+    .then(g => {
+      const c2 = syncCfg();
+      c2.gist = g.id;
+      c2.enabled = true;
+      c2.pushedAt = Date.now();
+      c2.remoteAt = g.updated_at;
+      syncSaveCfg(c2);
+      const gi = $('#syncGist'); if (gi) gi.value = g.id;
+      syncBadge('ok');
+      toast('已创建并开启同步，编号 ' + g.id, 7000);
+    })
+    .catch(e => { syncBadge('err'); toast('创建失败：' + e.message, 6000); });
+}
+function openSyncModal(){
+  MODAL = 'sync';
+  const c = syncCfg();
+  const on = syncOn();
+  const stateTxt = on
+    ? '已开启' + (c.remoteAt ? '，云端最后更新 ' + new Date(c.remoteAt).toLocaleString() : '')
+    : '未开启';
+  openModal('云同步',
+    '<div class="field" style="font-size:12.5px;color:var(--muted);line-height:1.7">状态：' + esc(stateTxt) + '<br>只同步文字提示词、名字和分类，<b>预览图留在各自设备上</b>，所以又快又小。电脑改完约 3 秒自动上传，手机打开会自动拉最新。</div>' +
+    '<div class="field"><label>GitHub 令牌（只需 gist 权限）</label><input id="syncToken" type="password" placeholder="ghp_ 开头的那串" value="' + esc(c.token || '') + '"></div>' +
+    '<div class="field"><label>Gist 编号（没有就点下面的按钮自动建）</label><input id="syncGist" placeholder="例如 3f2a1b9c..." value="' + esc(c.gist || '') + '"></div>' +
+    '<div class="field"><button class="btn" style="width:100%" data-act="sync-create">自动创建同步仓库</button></div>' +
+    '<div class="field"><button class="btn" style="width:100%" data-act="sync-now">立即上传本机内容</button></div>' +
+    '<div class="field"><button class="btn" style="width:100%" data-act="sync-pull">从云端拉取最新</button></div>' +
+    '<div class="field"><button class="btn danger" style="width:100%" data-act="sync-off">关闭同步</button></div>' +
+    '<div class="field" style="font-size:11.5px;color:var(--muted);line-height:1.6">令牌只保存在你自己这台设备的浏览器里，不会写进网页代码。拿到令牌的人可以改你的 Gist，别发给别人。</div>');
+  const sb = $('#saveBtn');
+  if (sb) sb.textContent = '保存并开启';
+}
+function commitSync(){
+  const tok = (($('#syncToken') || {}).value || '').trim();
+  const gid = (($('#syncGist') || {}).value || '').trim();
+  if (!tok){ toast('先填 GitHub 令牌'); return; }
+  if (!gid){ toast('先点「自动创建同步仓库」，或填一个 Gist 编号'); return; }
+  const cfg = syncCfg();
+  cfg.token = tok;
+  cfg.gist = gid;
+  cfg.enabled = true;
+  syncSaveCfg(cfg);
+  closeModal();
+  toast('同步已开启，正在核对云端…', 5000);
+  syncPull(true, true).then(r => {
+    if (!r.ok){ toast('连接失败：' + (r.reason || '未知'), 6000); return; }
+    syncPush(false);
+  });
 }
 
 /* ---------- 多选：分享 / 归类 / 删除（原地更新，不重建网格） ---------- */
@@ -1903,6 +2136,18 @@ document.addEventListener('click', function(e){
     if (act === 'delete-cancel'){ exitPick(); return; }
     if (act === 'delete-confirm'){ deleteSelected(); return; }
     if (act === 'export'){ exportBackup(); return; }
+    if (act === 'sync'){ openSyncModal(); return; }
+    if (act === 'sync-create'){ syncCreate(); return; }
+    if (act === 'sync-now'){ syncPush(false); return; }
+    if (act === 'sync-pull'){ syncPull(false, true); return; }
+    if (act === 'sync-off'){
+      const cfg = syncCfg();
+      cfg.enabled = false;
+      syncSaveCfg(cfg);
+      closeModal();
+      toast('已关闭同步，数据仍在本机');
+      return;
+    }
     if (act === 'export-full'){ doExportFull(); return; }
     if (act === 'export-lite'){ doExportLite(); return; }
     if (act === 'export-split'){ doExportSplit(); return; }
@@ -2248,7 +2493,25 @@ $('#lbStage').addEventListener('touchend', e => {
       toast('上次导入在读文件/解析这步被中断了（约 ' + humanSize(Number(stuck) || 0) + ' 的数据撑不住）。请改用「精简备份（不含图片）」或「分卷备份」', 9000);
     }, 600);
   }
+  /* 开了云同步就先跟云端对一次 */
+  if (syncOn()) setTimeout(syncBoot, 400);
 })();
+
+async function syncBoot(){
+  const r = await syncPull(true);
+  if (!r.ok){ return; }
+  const c = syncCfg();
+  const remoteAt = Date.parse(c.remoteAt || '') || 0;
+  const editAt = c.editAt || 0;
+  const pushedAt = c.pushedAt || 0;
+  if (r.skipped === 'local-newer' || (editAt > remoteAt && editAt > pushedAt)){
+    await syncPush(true);
+    return;
+  }
+  if (remoteAt && !r.empty){
+    toast('已同步云端最新版本', 2600);
+  }
+}
 </script>
 </body>
 </html>
