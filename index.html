@@ -1449,11 +1449,15 @@ async function buildSyncPayload(){
     (it.extras || []).forEach(x => { if (x.image) jobs.push(x); });
   }));
   if (jobs.length){
+    /* 图多的时候一开始就压得更狠，避免反复重压浪费时间 */
+    let side = 640, qq = 0.62;
+    if (jobs.length > 60){ side = 420; qq = 0.55; }
+    if (jobs.length > 160){ side = 300; qq = 0.48; }
     let i = 0;
     const worker = async function(){
       while (i < jobs.length){
         const j = jobs[i++];
-        j.image = await shrinkImage(j.image, 640, 0.62);
+        j.image = await shrinkImage(j.image, side, qq);
       }
     };
     const n = Math.min(4, jobs.length);
