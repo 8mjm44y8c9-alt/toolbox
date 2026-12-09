@@ -1468,6 +1468,10 @@ async function buildSyncPayload(){
     text = JSON.stringify(cp);
   }
   if (text.length > 6 * 1024 * 1024){
+    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 260, 0.45);
+    text = JSON.stringify(cp);
+  }
+  if (text.length > 9 * 1024 * 1024){
     lists.forEach(k => (cp[k] || []).forEach(it => {
       it.image = ''; it.gallery = [];
       (it.outfits || []).forEach(o => { o.image = ''; });
