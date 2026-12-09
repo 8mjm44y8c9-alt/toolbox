@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -1532,7 +1532,7 @@ function ghApi(path, opts){
   });
 }
 /* 合并云端：以云端为准，但本机已有的预览图优先保留（云端是小图，能补位但不顶掉原图） */
-function applyRemoteText(remote){
+function applyRemoteText(remote, forceImages){
   const nd = normalize(remote);
   const keepImg = function(localList, remoteNew){
     const map = {};
@@ -1540,6 +1540,11 @@ function applyRemoteText(remote){
     return (remoteNew || []).map(it => {
       const L = map[it.id];
       if (!L) return it;
+      if (forceImages){
+        /* 用户要求以云端图片为准：云端有图就用云端的 */
+        if (!it.image && L.image) it.image = L.image;
+        return it;
+      }
       if (L.image){ it.image = L.image; }
       if (L.imagePos){ it.imagePos = L.imagePos; }
       const og = {}; (L.gallery || []).forEach(g => { og[g.id] = g; });
@@ -1588,7 +1593,7 @@ function syncPush(silent){
       return { ok: false, reason: e.message };
     });
 }
-function syncPull(silent, force){
+function syncPull(silent, force, forceImages){
   if (!syncOn()) return Promise.resolve({ ok: false, reason: '未开启同步' });
   if (SYNC_BUSY) return Promise.resolve({ ok: false, reason: '正在同步中' });
   SYNC_BUSY = true;
@@ -1623,7 +1628,7 @@ function syncPull(silent, force){
             let d = null;
             try{ d = JSON.parse(content); }
             catch(e){ throw new Error('云端内容损坏'); }
-            return applyPulled(d, force, silent, remoteAt);
+            return applyPulled(d, force, silent, remoteAt, forceImages);
           });
       }
       if (!content){
@@ -1634,7 +1639,7 @@ function syncPull(silent, force){
       let d = null;
       try{ d = JSON.parse(content); }
       catch(e){ throw new Error('云端内容损坏'); }
-      return applyPulled(d, force, silent, remoteAt);
+      return applyPulled(d, force, silent, remoteAt, forceImages);
     })
     .catch(e => {
       SYNC_BUSY = false;
@@ -1644,7 +1649,7 @@ function syncPull(silent, force){
     });
 }
 /* 把解析好的云端数据应用到本机 */
-function applyPulled(d, force, silent, remoteAt){
+function applyPulled(d, force, silent, remoteAt, forceImages){
   {
       /* 保险：云端条目明显比本机少，先不动本机数据，免得把真实内容冲掉 */
       const remoteCount = countItems(normalize(d));
@@ -1654,7 +1659,7 @@ function applyPulled(d, force, silent, remoteAt){
         syncBadge('ok');
         return { ok: true, skipped: 'remote-smaller', remoteCount: remoteCount, localCount: localCount };
       }
-      applyRemoteText(d);
+      applyRemoteText(d, forceImages);
       SYNC_BUSY = false;
       syncBadge('ok');
       if (!silent) toast('已从云端拉取最新');
@@ -1718,6 +1723,8 @@ function openSyncModal(){
     '<div class="field"><button class="btn" style="width:100%" data-act="sync-create">自动创建同步仓库</button></div>' +
     '<div class="field"><button class="btn" style="width:100%" data-act="sync-now">立即上传本机内容</button></div>' +
     '<div class="field"><button class="btn" style="width:100%" data-act="sync-pull">从云端拉取最新</button></div>' +
+    '<div class="field"><button class="btn" style="width:100%" data-act="sync-force-img">用云端图片覆盖本机图片</button></div>' +
+    '<div class="field" style="font-size:11.5px;color:var(--muted);line-height:1.6">点了这个，本机每条卡片的图片会被云端那份替换（文字不受影响）。适合手机上还是旧图、看着糊的时候。</div>' +
     '<div class="field"><button class="btn danger" style="width:100%" data-act="sync-off">关闭同步</button></div>' +
     '<div class="field" style="font-size:11.5px;color:var(--muted);line-height:1.6">令牌只保存在你自己这台设备的浏览器里，不会写进网页代码。拿到令牌的人可以改你的 Gist，别发给别人。</div>');
   const sb = $('#saveBtn');
@@ -2272,6 +2279,11 @@ document.addEventListener('click', function(e){
     if (act === 'sync-create'){ syncCreate(); return; }
     if (act === 'sync-now'){ syncPush(false); return; }
     if (act === 'sync-pull'){ syncPull(false, true); return; }
+    if (act === 'sync-force-img'){
+      toast('正在用云端图片覆盖本机…', 5000);
+      syncPull(false, true, true);
+      return;
+    }
     if (act === 'sync-off'){
       const cfg = syncCfg();
       cfg.enabled = false;
