@@ -1419,7 +1419,10 @@ function shrinkImage(src, maxSide, q){
         const cv = document.createElement('canvas');
         cv.width = w; cv.height = h;
         cv.getContext('2d').drawImage(img, 0, 0, w, h);
-        const out = cv.toDataURL('image/jpeg', q);
+        /* 优先 WebP：同样清晰度体积约是 JPEG 的一半 */
+        let out = '';
+        try{ out = cv.toDataURL('image/webp', q); }catch(e){ out = ''; }
+        if (!out || out.indexOf('data:image/webp') !== 0) out = cv.toDataURL('image/jpeg', q);
         if (out && out.length < src.length){ SHRINK_CACHE[key] = out; finish(out); }
         else finish(src);
       }catch(e){ finish(src); }
@@ -1449,10 +1452,10 @@ async function buildSyncPayload(){
     (it.extras || []).forEach(x => { if (x.image) jobs.push(x); });
   }));
   if (jobs.length){
-    /* 图多的时候一开始就压得更狠，避免反复重压浪费时间 */
-    let side = 640, qq = 0.62;
-    if (jobs.length > 60){ side = 420; qq = 0.55; }
-    if (jobs.length > 160){ side = 300; qq = 0.48; }
+    /* 按图片数量选清晰度：手机上看得清为主，总量控制在能传完的范围 */
+    let side = 1000, qq = 0.82;
+    if (jobs.length > 120){ side = 850; qq = 0.78; }
+    if (jobs.length > 320){ side = 750; qq = 0.75; }
     let i = 0;
     const worker = async function(){
       while (i < jobs.length){
@@ -1466,16 +1469,16 @@ async function buildSyncPayload(){
     await Promise.all(ws);
   }
   let text = JSON.stringify(cp);
-  /* 还是太大就再压一档，实在不行只传文字，绝不让手机端崩掉 */
-  if (text.length > 4.5 * 1024 * 1024){
-    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 380, 0.5);
+  /* 还是太大就逐级降档，最后兜底只传文字，绝不让手机端崩掉 */
+  if (text.length > 26 * 1024 * 1024){
+    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 600, 0.7);
     text = JSON.stringify(cp);
   }
-  if (text.length > 6 * 1024 * 1024){
-    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 260, 0.45);
+  if (text.length > 34 * 1024 * 1024){
+    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 450, 0.62);
     text = JSON.stringify(cp);
   }
-  if (text.length > 9 * 1024 * 1024){
+  if (text.length > 40 * 1024 * 1024){
     lists.forEach(k => (cp[k] || []).forEach(it => {
       it.image = ''; it.gallery = [];
       (it.outfits || []).forEach(o => { o.image = ''; });
@@ -1708,7 +1711,7 @@ function openSyncModal(){
     : '未开启';
   const imgOn = c.images !== false;
   openModal('云同步',
-    '<div class="field" style="font-size:12.5px;color:var(--muted);line-height:1.7">状态：' + esc(stateTxt) + '<br>文字原样同步；预览图会压成 640px 小图一起同步（手机上看卡片够用，原图仍留在电脑）。电脑改完约 3 秒自动上传，手机打开自动拉最新，两边都能改。</div>' +
+    '<div class="field" style="font-size:12.5px;color:var(--muted);line-height:1.7">状态：' + esc(stateTxt) + '<br>文字原样同步；预览图按高清版同步（WebP，手机上看也清楚，电脑上的原图不受影响）。电脑改完约 3 秒自动上传，手机打开自动拉最新，两边都能改。</div>' +
     '<div class="field"><label>GitHub 令牌（只需 gist 权限）</label><input id="syncToken" type="password" placeholder="ghp_ 开头的那串" value="' + esc(c.token || '') + '"></div>' +
     '<div class="field"><label>Gist 编号（没有就点下面的按钮自动建）</label><input id="syncGist" placeholder="例如 3f2a1b9c..." value="' + esc(c.gist || '') + '"></div>' +
     '<div class="field" style="display:flex;align-items:center;gap:8px"><input id="syncImages" type="checkbox" ' + (imgOn ? 'checked' : '') + ' style="width:auto"><label for="syncImages" style="margin:0">同步预览图（压缩后，占用云端空间）</label></div>' +
