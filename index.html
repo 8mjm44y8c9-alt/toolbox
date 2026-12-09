@@ -438,10 +438,10 @@ const Store = {
     }catch(e){ lsVal = null; }
     return pickSaved(dbVal, lsVal);
   },
-  /* 先写 IndexedDB（手机上配额更大、不易被整包清理）；localStorage 仅作冷启动兜底 */
+  /* 先写 IndexedDB（容量大、不易被整包清理）；localStorage 只有约 5MB，大包直接跳过 */
   async set(v){
     let dbOk = false, lsOk = false, reason = '';
-    const payload = JSON.stringify(v);
+    const bytes = measureBytes(v);
     if (this.db){
       try{
         await new Promise((res, rej) => {
@@ -454,17 +454,35 @@ const Store = {
         dbOk = true;
       }catch(e){ reason = (e && e.name) || 'IndexedDB'; }
     }
-    try{ localStorage.setItem(KEY, payload); lsOk = true; }
-    catch(e){ if (!reason) reason = (e && e.name) || 'localStorage'; }
-    if (!dbOk && !lsOk) return { ok: false, reason: reason || '本地存储写入失败' };
-    return { ok: true, dbOk, lsOk };
+    /* localStorage 实际只有 ~5MB，超过就注定失败，别白做一次全量序列化 */
+    if (bytes < LS_LIMIT){
+      try{ localStorage.setItem(KEY, JSON.stringify(v)); lsOk = true; }
+      catch(e){ if (!reason) reason = (e && e.name) || 'localStorage'; }
+    } else if (!dbOk){
+      reason = '数据 ' + humanSize(bytes) + ' 超出本地存储容量';
+    }
+    if (!dbOk && !lsOk) return { ok: false, reason: reason || '本地存储写入失败', bytes };
+    return { ok: true, dbOk, lsOk, bytes };
   }
 };
 
-/* 当前数据体积（KB），用于存储不足时提示 */
-function dataSizeKB(v){
-  try{ return Math.round(JSON.stringify(v || {}).length / 1024); }catch(e){ return 0; }
+/* 体积统计（带缓存，避免大包反复 JSON.stringify 卡住页面） */
+const SIZE_CACHE = { obj: null, bytes: 0 };
+const LS_LIMIT = 3.5 * 1024 * 1024;   /* localStorage 保险线，约 5MB 上限留余量 */
+function measureBytes(v){
+  if (v && SIZE_CACHE.obj === v) return SIZE_CACHE.bytes;
+  let n = 0;
+  try{ n = JSON.stringify(v || {}).length; }catch(e){ n = 0; }
+  if (v){ SIZE_CACHE.obj = v; SIZE_CACHE.bytes = n; }
+  return n;
 }
+function humanSize(bytes){
+  bytes = bytes || 0;
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+  if (bytes >= 1024) return Math.round(bytes / 1024) + ' KB';
+  return bytes + ' B';
+}
+function dataSizeKB(v){ return Math.round(measureBytes(v) / 1024); }
 let storageWarnTimer = null;
 function storageWarn(reason){
   if (storageWarnTimer) return;
@@ -495,7 +513,7 @@ function save(){
   saveTimer = setTimeout(() => persistNow(), 320);
 }
 /* 立即落库：保存 / 删除 / 归类等关键操作不等防抖，避免页面被挂起时丢数据 */
-function persistNow(){ if (S) Store.set(S).then(r => { if (r && !r.ok) storageWarn(r.reason); }); }
+function persistNow(){ SIZE_CACHE.obj = null; if (S) Store.set(S).then(r => { if (r && !r.ok) storageWarn(r.reason); }); }
 function flushSave(){ return S ? Store.set(S).then(r => { if (r && !r.ok) storageWarn(r.reason); return r; }) : Promise.resolve({ ok: true }); }
 window.addEventListener('beforeunload', flushSave);
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
@@ -1528,7 +1546,7 @@ function cleanJsonText(raw){
   if (o !== -1 && c > o) t = t.slice(o, c + 1);
   return t.trim();
 }
-function importText(text){
+function importText(text, fromFile){
   const cleaned = cleanJsonText(text);
   if (!cleaned){ toast('内容是空的，请先粘贴 JSON 或选择文件'); return false; }
   let d;
@@ -1555,18 +1573,40 @@ function importText(text){
     S = nd;
     imported = countItems(S);
   }
-  flushSave();
+  SIZE_CACHE.obj = null;
   render();
-  toast('已导入 ' + imported + ' 项（当前约 ' + dataSizeKB(S) + ' KB）');
+  const bytes = measureBytes(S);
+  toast('已导入 ' + imported + ' 项（' + humanSize(bytes) + '），正在保存…');
+  flushSave().then(r => {
+    if (r && r.ok){
+      toast('已导入 ' + imported + ' 项（' + humanSize(bytes) + '），已存入本地');
+    } else {
+      toast('已导入 ' + imported + ' 项，但没能存进本地（' + ((r && r.reason) || '空间不足') + '）。请马上点「导出」备份');
+    }
+  });
   return true;
 }
 function importBackup(file){
   if (!file) return;
-  if (file.size && file.size > 25 * 1024 * 1024){ toast('文件超过 25MB，请先拆分或压缩图片后再导入'); return; }
+  const size = file.size || 0;
+  const MB = 1024 * 1024;
+  if (size > 400 * MB){
+    toast('文件 ' + humanSize(size) + ' 太大，浏览器解析不了，请在电脑上分卷导入');
+    return;
+  }
+  const slow = size > 40 * MB;
+  if (slow) toast('正在读取 ' + humanSize(size) + '，请让页面停在前台，稍等…');
   const reader = new FileReader();
   reader.onload = () => {
     if (reader.result == null){ toast('文件读取失败，可复制全文粘贴到导入框'); return; }
-    importText(reader.result);
+    const txt = reader.result;
+    /* 先让提示渲染出来，再做解析这件重活 */
+    setTimeout(() => {
+      try{ importText(txt, true); }
+      catch(err){
+        toast('解析失败：' + ((err && err.message) || '内存不足') + '。请改用电脑导入或把文件拆小');
+      }
+    }, slow ? 80 : 0);
   };
   reader.onerror = () => toast('文件读取失败，可复制全文粘贴到导入框');
   reader.onabort = () => toast('读取被中断，请重试或改用粘贴');
@@ -1575,12 +1615,12 @@ function importBackup(file){
 }
 function openImportModal(){
   MODAL = 'import';
-  const cur = '当前已有 ' + countItems(S) + ' 项，约 ' + dataSizeKB(S) + ' KB';
+  const cur = '当前已有 ' + countItems(S) + ' 项，约 ' + humanSize(measureBytes(S));
   openModal('导入',
     '<div class="field" style="font-size:12.5px;color:var(--muted)">' + cur + '</div>' +
     '<div class="field"><label>粘贴分享内容 / 备份 JSON</label><textarea id="importText" rows="6" placeholder="把备份/分享 JSON 全文粘贴到这里；手机上选文件没反应时，用这种方式最稳"></textarea></div>' +
     '<div class="field"><button class="btn" id="importFileBtn">选择 JSON 文件</button></div>' +
-    '<div class="field" style="font-size:12px;color:var(--muted);line-height:1.6">支持本工具「导出」的备份文件，或别人发来的分享码。整体覆盖时，若文件里没有可识别数据，会保留你当前的内容不会清空。</div>');
+    '<div class="field" style="font-size:12px;color:var(--muted);line-height:1.6">支持本工具「导出」的备份文件，或别人发来的分享码。大文件（几十 MB）也能导入，建议在电脑上操作并让页面保持在前台；导入后会自动存进本地。整体覆盖时，若文件里没有可识别数据，会保留你当前的内容不会清空。</div>');
   $('#saveBtn').textContent = '导入';
 }
 
