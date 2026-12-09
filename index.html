@@ -647,12 +647,12 @@ function copyText(text){
   }
   return Promise.resolve(legacy());
 }
-function toast(msg){
+function toast(msg, ms){
   const t = $('#toast');
   t.textContent = msg;
   t.classList.add('on');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('on'), 2200);
+  toastTimer = setTimeout(() => t.classList.remove('on'), ms || 2200);
 }
 let toastTimer = null;
 
@@ -1307,20 +1307,79 @@ function commit(){
   toast('已保存');
 }
 
-function exportBackup(){
-  const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
+function stampName(tag){
   const now = new Date();
   const pad = n => String(n).padStart(2, '0');
-  const stamp = now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes());
+  return 'prompt-archive-' + tag + '-' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + '.json';
+}
+function downloadJson(obj, name){
+  const text = JSON.stringify(obj);
+  const bytes = text.length;
+  const blob = new Blob([text], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'prompt-archive-backup-' + stamp + '.json';
+  a.download = name;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast('已导出备份（约 ' + dataSizeKB(S) + ' KB），请把文件存到网盘或手机文件，清缓存不会丢');
+  setTimeout(() => URL.revokeObjectURL(url), 6000);
+  return bytes;
+}
+/* 去掉所有预览图，只留文字：体积从几十 MB 掉到几十 KB，手机才导得进去 */
+function stripImages(src){
+  const cp = JSON.parse(JSON.stringify(src));
+  ['artists', 'actions', 'characters'].forEach(k => {
+    (cp[k] || []).forEach(it => {
+      it.image = '';
+      it.gallery = [];
+      (it.outfits || []).forEach(o => { o.image = ''; });
+      (it.extras || []).forEach(x => { x.image = ''; });
+    });
+  });
+  return cp;
+}
+function exportBackup(){
+  const total = countItems(S);
+  openModal('导出备份',
+    '<div class="field" style="font-size:12.5px;color:var(--muted)">共 ' + total + ' 项，约 ' + humanSize(measureBytes(S)) + '</div>' +
+    '<div class="field"><button class="btn primary" style="width:100%" data-act="export-full">完整备份（含图片）</button><div style="font-size:12px;color:var(--muted);line-height:1.6;margin-top:8px">原样导出，最完整。文件大，适合放电脑和网盘。</div></div>' +
+    '<div class="field"><button class="btn" style="width:100%" data-act="export-lite">精简备份（不含图片）</button><div style="font-size:12px;color:var(--muted);line-height:1.6;margin-top:8px">只留文字提示词，通常几十 KB。<b>要把资料弄到手机上，用这个。</b>导入时会整体替换。</div></div>' +
+    '<div class="field"><button class="btn" style="width:100%" data-act="export-split">分卷备份（每 15 项一个文件）</button><div style="font-size:12px;color:var(--muted);line-height:1.6;margin-top:8px">切成多个小文件，手机上一个个导入，内容累加不覆盖。</div></div>');
+  const sb = $('#saveBtn');
+  if (sb) sb.style.display = 'none';
+  MODAL = 'export';
+}
+function doExportFull(){
+  closeModal();
+  const bytes = downloadJson(S, stampName('full'));
+  toast('已导出完整备份（' + humanSize(bytes) + '）');
+}
+function doExportLite(){
+  closeModal();
+  toast('正在生成精简备份…', 6000);
+  setTimeout(() => {
+    try{
+      const bytes = downloadJson(stripImages(S), stampName('lite'));
+      toast('已导出精简备份（' + humanSize(bytes) + '），手机上导入这个就行', 5000);
+    }catch(e){ toast('生成失败：' + ((e && e.message) || '内存不足')); }
+  }, 80);
+}
+function doExportSplit(){
+  closeModal();
+  const all = [];
+  ['artist', 'character', 'action'].forEach(k => poolOf(k).forEach(it => all.push({ kind: k, data: it })));
+  if (!all.length){ toast('还没有可导出的内容'); return; }
+  const per = 15;
+  const parts = Math.ceil(all.length / per);
+  toast('正在导出 ' + parts + ' 个分卷，若浏览器问是否允许多次下载，请点允许', 5000);
+  for (let i = 0; i < parts; i++){
+    const chunk = all.slice(i * per, (i + 1) * per);
+    setTimeout(() => {
+      downloadJson({ app: 'promptarchive', version: 1, shared: true, categories: S.categories, items: chunk },
+        'prompt-part-' + (i + 1) + 'of' + parts + '.json');
+    }, i * 900);
+  }
 }
 
 /* ---------- 多选：分享 / 归类 / 删除（原地更新，不重建网格） ---------- */
@@ -1537,10 +1596,35 @@ function mergeShare(payload){
     else if (kind === 'action'){ const n = normalize({ actions: [d] }).actions[0]; n.id = uid('p'); S.actions.push(n); }
   });
 }
+/* 导入断点标记：手机内存不够时页面会被系统直接杀掉，靠这个留痕才能判断死在哪一步 */
+const IMPORT_MARK = 'promptarchive.importing';
+function IMPORT_MARK_ON(chars){
+  try{ sessionStorage.setItem(IMPORT_MARK, String(chars || 0)); }catch(e){}
+}
+function IMPORT_MARK_OFF(){
+  try{ sessionStorage.removeItem(IMPORT_MARK); }catch(e){}
+}
+function IMPORT_MARK_GET(){
+  try{ return sessionStorage.getItem(IMPORT_MARK); }catch(e){ return null; }
+}
 /* 清洗粘贴/读入的文本：去 BOM、剥代码围栏、截取 JSON 主体，容忍前后夹杂的说明文字 */
 function cleanJsonText(raw){
   if (raw == null) return '';
-  let t = String(raw).replace(/^\uFEFF/, '').trim();
+  const s = String(raw);
+  /* 大文件走快通道：本身就是完整 JSON 时不做任何拷贝，手机内存才扛得住 */
+  if (s.length > 1000000){
+    let a = 0;
+    if (s.charCodeAt(0) === 65279) a = 1;
+    let b = s.length - 1;
+    while (b > a){
+      const c = s.charCodeAt(b);
+      if (c === 10 || c === 13 || c === 32 || c === 9) b--; else break;
+    }
+    if (s.charCodeAt(a) === 123 && s.charCodeAt(b) === 125){
+      return (a === 0 && b === s.length - 1) ? s : s.slice(a, b + 1);
+    }
+  }
+  let t = s.replace(/^\uFEFF/, '').trim();
   t = t.replace(/^```(?:json|JSON)?\s*/i, '').replace(/```\s*$/, '').trim();
   const o = t.indexOf('{'), c = t.lastIndexOf('}');
   if (o !== -1 && c > o) t = t.slice(o, c + 1);
@@ -1549,13 +1633,16 @@ function cleanJsonText(raw){
 function importText(text, fromFile){
   const cleaned = cleanJsonText(text);
   if (!cleaned){ toast('内容是空的，请先粘贴 JSON 或选择文件'); return false; }
+  IMPORT_MARK_ON(cleaned.length);
   let d;
   try{ d = JSON.parse(cleaned); }
   catch(e){
+    IMPORT_MARK_OFF();
     const msg = (e && e.message) ? e.message.split('\n')[0].slice(0, 70) : '格式错误';
     toast('JSON 打不开：' + msg + '（是否被改成文本或夹带了多余文字）');
     return false;
   }
+  IMPORT_MARK_OFF();
   /* 兼容外层多包了一层 data 的导出 */
   if (d && typeof d === 'object' && !Array.isArray(d) && d.data && typeof d.data === 'object' && !Array.isArray(d.data)){
     d = d.data;
@@ -1590,28 +1677,41 @@ function importBackup(file){
   if (!file) return;
   const size = file.size || 0;
   const MB = 1024 * 1024;
+  const ua = navigator.userAgent || '';
+  const isPhone = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
   if (size > 400 * MB){
-    toast('文件 ' + humanSize(size) + ' 太大，浏览器解析不了，请在电脑上分卷导入');
+    toast('文件 ' + humanSize(size) + ' 超出浏览器能解析的范围，请在电脑上用「分卷备份」导出后再导', 6000);
     return;
   }
-  const slow = size > 40 * MB;
-  if (slow) toast('正在读取 ' + humanSize(size) + '，请让页面停在前台，稍等…');
-  const reader = new FileReader();
+  /* 手机内存大约是电脑的十分之一，几十 MB 一次性解析基本必崩 */
+  if (isPhone && size > 60 * MB){
+    toast('手机带不动 ' + humanSize(size) + ' 的文件（你现在就是卡在这）。请在电脑上点「导出 → 精简备份（不含图片）」或「分卷备份」，把生成的小文件发到手机再导入', 9000);
+    return;
+  }
+  const slow = size > 12 * MB;
+  if (slow) toast('① 正在读取 ' + humanSize(size) + '，别切走页面…', 9000);
+  let reader;
+  try{ reader = new FileReader(); }
+  catch(e){ toast('这个浏览器不支持读文件，请在电脑上导入'); return; }
   reader.onload = () => {
-    if (reader.result == null){ toast('文件读取失败，可复制全文粘贴到导入框'); return; }
     const txt = reader.result;
+    reader = null;
+    if (txt == null){ toast('文件读取失败，可把内容复制粘贴到导入框'); return; }
     /* 先让提示渲染出来，再做解析这件重活 */
     setTimeout(() => {
-      try{ importText(txt, true); }
-      catch(err){
-        toast('解析失败：' + ((err && err.message) || '内存不足') + '。请改用电脑导入或把文件拆小');
+      try{
+        if (slow) toast('② 正在解析 ' + humanSize(size) + '，别切走页面…', 9000);
+        importText(txt, true);
+      }catch(err){
+        IMPORT_MARK_OFF();
+        toast('解析失败：' + ((err && err.message) || '内存不足') + '。请改用精简备份，或在电脑上导入', 7000);
       }
-    }, slow ? 80 : 0);
+    }, slow ? 150 : 0);
   };
-  reader.onerror = () => toast('文件读取失败，可复制全文粘贴到导入框');
-  reader.onabort = () => toast('读取被中断，请重试或改用粘贴');
+  reader.onerror = () => { reader = null; toast('文件读取失败，可把内容复制粘贴到导入框'); };
+  reader.onabort = () => { reader = null; toast('读取被中断，请重试或改用粘贴'); };
   try{ reader.readAsText(file, 'utf-8'); }
-  catch(e){ toast('文件打不开，可复制全文粘贴到导入框'); }
+  catch(e){ reader = null; toast('文件打不开，可把内容复制粘贴到导入框'); }
 }
 function openImportModal(){
   MODAL = 'import';
@@ -1620,7 +1720,7 @@ function openImportModal(){
     '<div class="field" style="font-size:12.5px;color:var(--muted)">' + cur + '</div>' +
     '<div class="field"><label>粘贴分享内容 / 备份 JSON</label><textarea id="importText" rows="6" placeholder="把备份/分享 JSON 全文粘贴到这里；手机上选文件没反应时，用这种方式最稳"></textarea></div>' +
     '<div class="field"><button class="btn" id="importFileBtn">选择 JSON 文件</button></div>' +
-    '<div class="field" style="font-size:12px;color:var(--muted);line-height:1.6">支持本工具「导出」的备份文件，或别人发来的分享码。大文件（几十 MB）也能导入，建议在电脑上操作并让页面保持在前台；导入后会自动存进本地。整体覆盖时，若文件里没有可识别数据，会保留你当前的内容不会清空。</div>');
+    '<div class="field" style="font-size:12px;color:var(--muted);line-height:1.6">支持本工具「导出」的备份文件，或别人发来的分享码。整体覆盖时，若文件里没有可识别数据，会保留你当前的内容不会清空。<br><b>手机请注意：</b>超过 40MB 的备份手机内存带不动，会一直卡在"正在导入"。请先在电脑上「导出 → 精简备份（不含图片）」，或「分卷备份」，把生成的小文件发到手机再导入。</div>');
   $('#saveBtn').textContent = '导入';
 }
 
@@ -1803,6 +1903,9 @@ document.addEventListener('click', function(e){
     if (act === 'delete-cancel'){ exitPick(); return; }
     if (act === 'delete-confirm'){ deleteSelected(); return; }
     if (act === 'export'){ exportBackup(); return; }
+    if (act === 'export-full'){ doExportFull(); return; }
+    if (act === 'export-lite'){ doExportLite(); return; }
+    if (act === 'export-split'){ doExportSplit(); return; }
     if (act === 'import'){ openImportModal(); return; }
     if (act === 'share'){ enterShare(); return; }
     if (act === 'share-cancel'){ exitPick(); return; }
@@ -2137,6 +2240,14 @@ $('#lbStage').addEventListener('touchend', e => {
   const saved = await Store.get();
   S = normalize(saved && (saved.artists || saved.actions || saved.characters) ? saved : seed());
   render();
+  /* 上次导入没走完就没了（页面被系统杀掉）——直接告诉用户死在哪一步 */
+  const stuck = IMPORT_MARK_GET();
+  if (stuck != null){
+    IMPORT_MARK_OFF();
+    setTimeout(() => {
+      toast('上次导入在读文件/解析这步被中断了（约 ' + humanSize(Number(stuck) || 0) + ' 的数据撑不住）。请改用「精简备份（不含图片）」或「分卷备份」', 9000);
+    }, 600);
+  }
 })();
 </script>
 </body>
