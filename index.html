@@ -1607,6 +1607,14 @@ function syncPull(silent, force){
       let d = null;
       try{ d = JSON.parse(content); }
       catch(e){ throw new Error('云端内容损坏'); }
+      /* 保险：云端条目明显比本机少，先不动本机数据，免得把真实内容冲掉 */
+      const remoteCount = countItems(normalize(d));
+      const localCount = countItems(S);
+      if (!force && remoteCount < localCount){
+        SYNC_BUSY = false;
+        syncBadge('ok');
+        return { ok: true, skipped: 'remote-smaller', remoteCount: remoteCount, localCount: localCount };
+      }
       applyRemoteText(d);
       SYNC_BUSY = false;
       syncBadge('ok');
@@ -1698,6 +1706,10 @@ function commitSync(){
   toast('同步已开启，正在核对云端…', 5000);
   syncPull(true, true).then(r => {
     if (!r.ok){ toast('连接失败：' + (r.reason || '未知'), 6000); return; }
+    if (r.skipped === 'remote-smaller'){
+      toast('云端只有 ' + r.remoteCount + ' 项，你本机有 ' + r.localCount + ' 项。为了不冲掉你的数据，这次没有同步；确认要以本机为准，就点「立即上传本机内容」', 12000);
+      return;
+    }
     syncPush(false);
   });
 }
@@ -2587,6 +2599,10 @@ $('#lbStage').addEventListener('touchend', e => {
 async function syncBoot(){
   const r = await syncPull(true);
   if (!r.ok){ return; }
+  if (r.skipped === 'remote-smaller'){
+    toast('云端条目比你本机少（' + r.remoteCount + ' 对 ' + r.localCount + '），已保留本机数据。要以本机为准就点「同步 → 立即上传本机内容」', 9000);
+    return;
+  }
   const c = syncCfg();
   const remoteAt = Date.parse(c.remoteAt || '') || 0;
   const editAt = c.editAt || 0;
