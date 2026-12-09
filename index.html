@@ -1452,10 +1452,8 @@ async function buildSyncPayload(){
     (it.extras || []).forEach(x => { if (x.image) jobs.push(x); });
   }));
   if (jobs.length){
-    /* 按图片数量选清晰度：手机上看得清为主，总量控制在能传完的范围 */
-    let side = 1000, qq = 0.82;
-    if (jobs.length > 120){ side = 850; qq = 0.78; }
-    if (jobs.length > 320){ side = 750; qq = 0.75; }
+    /* 准无损：不缩尺寸，只做极轻量重编码，手机上看和原 PNG 基本一致 */
+    let side = 1600, qq = 0.9;
     let i = 0;
     const worker = async function(){
       while (i < jobs.length){
@@ -1470,15 +1468,15 @@ async function buildSyncPayload(){
   }
   let text = JSON.stringify(cp);
   /* 还是太大就逐级降档，最后兜底只传文字，绝不让手机端崩掉 */
-  if (text.length > 26 * 1024 * 1024){
-    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 600, 0.7);
-    text = JSON.stringify(cp);
-  }
-  if (text.length > 34 * 1024 * 1024){
-    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 450, 0.62);
+  if (text.length > 30 * 1024 * 1024){
+    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 1000, 0.86);
     text = JSON.stringify(cp);
   }
   if (text.length > 40 * 1024 * 1024){
+    for (let i = 0; i < jobs.length; i++) jobs[i].image = await shrinkImage(jobs[i].image, 800, 0.8);
+    text = JSON.stringify(cp);
+  }
+  if (text.length > 55 * 1024 * 1024){
     lists.forEach(k => (cp[k] || []).forEach(it => {
       it.image = ''; it.gallery = [];
       (it.outfits || []).forEach(o => { o.image = ''; });
