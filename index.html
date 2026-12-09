@@ -1602,11 +1602,27 @@ function syncPull(silent, force){
         return { ok: true, skipped: 'local-newer', remoteAt };
       }
       const f = g && g.files && g.files[SYNC_FILE];
-      const content = f ? (f.content || '') : '';
+      let content = f ? (f.content || '') : '';
       const cfg = syncCfg();
       cfg.remoteAt = g.updated_at || '';
       cfg.pulledAt = Date.now();
       syncSaveCfg(cfg);
+      /* Gist 接口对超过 1MB 的文件只给截断内容，这种情况改走原始地址取全文 */
+      if (f && (f.truncated || !content) && f.raw_url){
+        return fetch(f.raw_url + '?cb=' + Date.now(), { cache: 'no-store' })
+          .then(r => r.text())
+          .then(txt => {
+            content = txt || '';
+            if (!content){
+              SYNC_BUSY = false; syncBadge('ok');
+              return { ok: true, empty: true };
+            }
+            let d = null;
+            try{ d = JSON.parse(content); }
+            catch(e){ throw new Error('云端内容损坏'); }
+            return applyPulled(d, force, silent, remoteAt);
+          });
+      }
       if (!content){
         SYNC_BUSY = false;
         syncBadge('ok');
@@ -1615,6 +1631,18 @@ function syncPull(silent, force){
       let d = null;
       try{ d = JSON.parse(content); }
       catch(e){ throw new Error('云端内容损坏'); }
+      return applyPulled(d, force, silent, remoteAt);
+    })
+    .catch(e => {
+      SYNC_BUSY = false;
+      syncBadge('err');
+      if (!silent) toast('拉取失败：' + e.message, 6000);
+      return { ok: false, reason: e.message };
+    });
+}
+/* 把解析好的云端数据应用到本机 */
+function applyPulled(d, force, silent, remoteAt){
+  {
       /* 保险：云端条目明显比本机少，先不动本机数据，免得把真实内容冲掉 */
       const remoteCount = countItems(normalize(d));
       const localCount = countItems(S);
@@ -1628,13 +1656,7 @@ function syncPull(silent, force){
       syncBadge('ok');
       if (!silent) toast('已从云端拉取最新');
       return { ok: true, remoteAt };
-    })
-    .catch(e => {
-      SYNC_BUSY = false;
-      syncBadge('err');
-      if (!silent) toast('拉取失败：' + e.message, 6000);
-      return { ok: false, reason: e.message };
-    });
+    }
 }
 function syncSchedule(){
   if (!syncOn()) return;
