@@ -1,0 +1,73 @@
+{
+  "profile": {
+    "name": "我的工具箱",
+    "sub": "工具箱 · TOOLBOX"
+  },
+  "categories": {
+    "artist": [],
+    "character": [],
+    "action": []
+  },
+  "artists": [
+    {
+      "id": "a7ac9ml9or",
+      "name": "柔光厚涂",
+      "image": "",
+      "imagePos": null,
+      "prompt": "单人半身，柔和厚涂质感，暖调边缘光，皮肤通透，发丝细碎蓬松，背景虚化，低饱和氛围。\n打光：侧后方暖光，正面补一层冷灰反光。",
+      "negative": "低清晰度，模糊，多余肢体，畸形手，水印，文字，过曝，杂乱背景。",
+      "cats": [],
+      "gallery": []
+    },
+    {
+      "id": "ai9wb0k9or",
+      "name": "清冷线稿",
+      "image": "",
+      "imagePos": null,
+      "prompt": "干净线稿，线条纤细利落，留白多，淡灰上色，五官克制，衣褶用少量细线交代。",
+      "negative": "厚重色块，脏线，锯齿边缘，上色溢出，复杂背景。",
+      "cats": [],
+      "gallery": []
+    }
+  ],
+  "actions": [
+    {
+      "id": "p34z36l9or",
+      "name": "抬手拂发",
+      "image": "",
+      "imagePos": null,
+      "prompt": "一只手抬到耳侧，指尖拢起一缕头发，手腕放松，肩部微沉，视线略微向下。",
+      "extras": [],
+      "cats": []
+    },
+    {
+      "id": "pbbwh1s9or",
+      "name": "侧身回望",
+      "image": "",
+      "imagePos": null,
+      "prompt": "身体侧对镜头，肩线斜向，头转回来看向观者，重心落在后腿，衣角带一点向后的动势。",
+      "extras": [],
+      "cats": []
+    }
+  ],
+  "characters": [
+    {
+      "id": "cgo1qen9or",
+      "name": "示例角色",
+      "image": "",
+      "imagePos": null,
+      "intro": "（人物介绍）身份、性格、气质、关系背景……按你习惯的写法写。",
+      "prompt": "（正向提示词）脸型、五官、发型、瞳色、气质、身形……按你习惯的写法分行写。",
+      "cats": [],
+      "outfits": [
+        {
+          "id": "o823oxe9or",
+          "name": "示例套装",
+          "image": "",
+          "imagePos": null,
+          "prompt": "（服装提示词）上衣、下装、配饰、材质、配色……"
+        }
+      ]
+    }
+  ]
+}
